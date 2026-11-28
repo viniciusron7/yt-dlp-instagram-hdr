@@ -101,7 +101,9 @@ class AccountSafetyTests(unittest.TestCase):
 
     def test_login_verification_and_suspension_redirects_stop_access(self):
         for path in ('accounts/login/?next=/reel/ABC/', 'challenge/123/', 'checkpoint/',
-                     'accounts/suspended/', 'accounts/disabled/', 'consent/'):
+                     'accounts/suspended/', 'accounts/disabled/', 'consent/',
+                     # Instagram bounces a throttled session to the site root
+                     ''):
             with self.subTest(path=path):
                 extractor = self.make_extractor()
                 with mock.patch.object(InstagramBaseIE, '_request_webpage', return_value=SimpleNamespace(
@@ -125,7 +127,7 @@ class AccountSafetyTests(unittest.TestCase):
         post = self.make_extractor()
         story = self.make_extractor(plugin.InstagramHDRStoryIE, downloader=post._downloader)
         with mock.patch.object(InstagramBaseIE, '_request_webpage', return_value=SimpleNamespace(
-                url='https://www.instagram.com/')) as request, \
+                url='https://www.instagram.com/reel/ABC/')) as request, \
                 mock.patch.object(plugin.time, 'monotonic', side_effect=[10.0, 10.25, 12.0]), \
                 mock.patch.object(plugin.time, 'sleep') as sleep:
             post._request_webpage('https://www.instagram.com/reel/ABC/', 'ABC')

@@ -18,15 +18,18 @@ class HEVCOutputTests(unittest.TestCase):
             converter = InstagramHDRHEVCPP()
             converter._available_encoders = set()
             converter.to_screen = lambda *_args: None
-            converter._verify = lambda _path: 'vp9'
+            converter._verify = lambda _path, **_kwargs: 'vp9'
             converter._encode = lambda _src, dest, *_args: Path(dest).write_bytes(b'wrong codec')
             info = {
                 '_instagram_hdr': True, '_instagram_hdr_hevc': True,
                 'dynamic_range': 'HLG', 'filepath': str(source), 'ext': 'mp4',
             }
 
-            with self.assertRaisesRegex(PostProcessingError, 'expected hevc, got vp9'):
-                converter.run(info)
+            # Warn and skip: failing the item would strand the finished download
+            warnings = []
+            converter.report_warning = warnings.append
+            self.assertEqual(converter.run(info), ([], info))
+            self.assertTrue(any('expected hevc, got vp9' in warning for warning in warnings), warnings)
 
             self.assertEqual(source.read_bytes(), b'original')
             self.assertEqual(list(Path(directory).iterdir()), [source])
@@ -45,7 +48,7 @@ class HEVCOutputTests(unittest.TestCase):
                 Path(dest).write_text('vp9' if encoder == 'hevc_videotoolbox' else 'hevc')
 
             converter._encode = encode
-            converter._verify = lambda path: Path(path).read_text()
+            converter._verify = lambda path, **_kwargs: Path(path).read_text()
             converter._convert('input.mp4', output)
 
             self.assertEqual(used, ['hevc_videotoolbox', 'libx265'])

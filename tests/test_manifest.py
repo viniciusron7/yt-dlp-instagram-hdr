@@ -1,8 +1,10 @@
+import configparser
 import contextlib
 import errno
 import html
 import json
 import os
+import re
 import shutil
 import subprocess
 import inspect
@@ -13,7 +15,7 @@ from types import SimpleNamespace
 from unittest import mock
 
 from yt_dlp import YoutubeDL
-from yt_dlp.extractor.instagram import InstagramIE, InstagramStoryIE
+from yt_dlp.extractor.instagram import InstagramBaseIE, InstagramIE, InstagramStoryIE
 from yt_dlp.globals import plugin_dirs
 from yt_dlp.postprocessor.common import PostProcessor
 from yt_dlp.postprocessor.ffmpeg import FFmpegPostProcessorError
@@ -83,9 +85,20 @@ def fake_hevc_converter(downloader=None, encode=None):
     converter = InstagramHDRHEVCPP(downloader)
     converter.to_screen = converter.write_debug = converter.report_warning = lambda *_args, **_kwargs: None
     converter._available_encoders = set()
-    converter._verify = lambda path: 'hevc' if Path(path).read_bytes() == b'hevc' else 'vp9'
+    converter._verify = lambda path, **_kwargs: 'hevc' if Path(path).read_bytes() == b'hevc' else 'vp9'
     converter._encode = encode or (lambda _src, dest, *_args: Path(dest).write_bytes(b'hevc'))
     return converter
+
+
+def assert_skipped(case, converter, info, pattern):
+    """The conversion is skipped with a warning; failing the item would strand the
+    download in the temporary directory and skip its --download-archive entry."""
+    warnings = []
+    converter.report_warning = warnings.append
+    case.assertEqual(converter.run(info), ([], info))
+    case.assertTrue(any(pattern in warning for warning in warnings),
+                    f'{pattern!r} not in {warnings!r}')
+    return warnings
 
 
 def hevc_info(path, ext=None, **extra):
@@ -219,6 +232,93 @@ class ManifestTests(unittest.TestCase):
         self.assertTrue(extractor._fallback_to_native)
         self.assertEqual(len(warnings), 1)
         self.assertIn('Falling back', warnings[0])
+
+    def test_the_module_version_matches_the_package_version(self):
+        config = configparser.ConfigParser()
+        config.read(Path(__file__).resolve().parents[1] / 'setup.cfg')
+        self.assertEqual(PLUGIN_MODULE.__version__, config['metadata']['version'])
+
+    def test_every_option_read_is_a_documented_option(self):
+        source = Path(PLUGIN_MODULE.__file__).read_text()
+        read = set(re.findall(r"_plugin_(?:flag|value|configuration_arg)\('([a-z_]+)'", source))
+        self.assertTrue(read, 'the option readers moved; update this test')
+        self.assertEqual(read - PLUGIN_MODULE._KNOWN_ARGS, set())
+
+    def test_unknown_options_and_namespaces_are_reported(self):
+        cases = {
+            'unknown key': ({'instagramhdr': {'hvec': ['1']}}, 'unknown instagramhdr option(s): hvec'),
+            'mistyped namespace': ({'instagramhdrstories': {'hevc': ['1']}},
+                                   'unknown extractor-args key(s): instagramhdrstories'),
+            'other extractor': ({'youtube': {'player_client': ['web']}}, None),
+        }
+        for name, (args, expected) in cases.items():
+            with self.subTest(name), YoutubeDL({
+                    'quiet': True, 'extractor_args': args}, auto_init=False) as downloader:
+                extractor = InstagramHDRIE(downloader)
+                warnings = []
+                extractor.report_warning = lambda message, *_a, **_k: warnings.append(message)
+                extractor._validate_plugin_args()
+                if expected is None:
+                    self.assertEqual(warnings, [])
+                else:
+                    self.assertTrue(any(expected in warning for warning in warnings), warnings)
+
+    def test_boolean_options_reject_a_typo_instead_of_reading_it_as_true(self):
+        for value, expected in (('1', True), ('true', True), ('', True), ('on', True),
+                                ('0', False), ('false', False), ('no', False), ('off', False)):
+            with self.subTest(value=value), YoutubeDL({
+                    'quiet': True, 'extractor_args': {'instagramhdr': {'hevc': [value]}}},
+                    auto_init=False) as downloader:
+                self.assertIs(InstagramHDRIE(downloader)._plugin_flag('hevc'), expected)
+
+        with YoutubeDL({'quiet': True, 'extractor_args': {
+                'instagramhdr': {'hevc': ['flase']}}}, auto_init=False) as downloader:
+            extractor = InstagramHDRIE(downloader)
+            extractor._get_cookies = lambda _url: self.fail('a bad value must stop first')
+            with self.assertRaisesRegex(ExtractorError, 'instagramhdr:hevc must be'):
+                extractor._real_initialize()
+
+    def test_native_app_id_selects_the_plugin_api_mode(self):
+        app_ids = InstagramBaseIE._APP_IDS
+        cases = {
+            'ios name': ({'instagram': {'app_id': ['ios']}}, 'ios', app_ids['ios'], None),
+            'web name': ({'instagram': {'app_id': ['web']}}, 'web', app_ids['web'], None),
+            'ios id': ({'instagram': {'app_id': [app_ids['ios']]}}, 'ios', app_ids['ios'], None),
+            'unknown id': ({'instagram': {'app_id': ['999']}}, 'auto', app_ids['web'], 'not supported'),
+            # The plugin's own option is more specific, so it wins
+            'both': ({'instagram': {'app_id': ['ios']}, 'instagramhdr': {'api': ['web']}},
+                     'web', app_ids['web'], None),
+            'neither': ({}, 'auto', app_ids['web'], None),
+        }
+        for name, (args, mode, app_id, warning) in cases.items():
+            with self.subTest(name), YoutubeDL({
+                    'quiet': True, 'extractor_args': args}, auto_init=False) as downloader:
+                extractor = InstagramHDRIE(downloader)
+                warnings = []
+                extractor.report_warning = lambda message, *_a, **_k: warnings.append(message)
+                self.assertEqual(extractor._api_mode(), mode)
+                self.assertEqual(extractor._app_id, app_id)
+                if warning:
+                    self.assertTrue(any(warning in item for item in warnings), warnings)
+                else:
+                    self.assertEqual(warnings, [])
+
+    def test_an_invalid_shortcode_is_reported_without_a_bug_notice(self):
+        extractor = InstagramHDRIE()
+        extractor._download_media_info = lambda *_args, **_kwargs: self.fail(
+            'a URL that cannot hold a media id must not reach Instagram')
+        with self.assertRaises(ExtractorError) as caught:
+            extractor._extract_api('https://www.instagram.com/reel/AB.CD/')
+        self.assertIn('not a valid Instagram shortcode', caught.exception.orig_msg)
+        self.assertTrue(caught.exception.expected)
+
+    def test_a_missing_media_item_is_an_expected_error(self):
+        extractor = InstagramHDRIE()
+        extractor._download_media_info = lambda *_args, **_kwargs: None
+        with self.assertRaises(ExtractorError) as caught:
+            extractor._extract_api('https://www.instagram.com/reel/ABC123/')
+        self.assertIn('may have been deleted', caught.exception.orig_msg)
+        self.assertTrue(caught.exception.expected)
 
     def test_bad_hevc_encoder_is_reported_before_any_request(self):
         with YoutubeDL({'quiet': True, 'no_warnings': True, 'extractor_args': {
@@ -536,6 +636,71 @@ class ManifestTests(unittest.TestCase):
             [('hdr-video', None), ('123v-0', 1280), ('123v-1', 852)],
         )
 
+    def test_img_index_selects_one_carousel_slide_with_no_playlist(self):
+        def carousel(count):
+            return {'_type': 'playlist', 'id': 'ABC', 'entries': [
+                {'id': f'slide{index}', 'formats': [{'url': f'https://cdn.example/{index}.mp4'}]}
+                for index in range(1, count + 1)]}
+
+        cases = {
+            # --no-playlist plus the index the share link carried
+            'selected': (True, '?img_index=3', 'slide3', None),
+            'first slide': (True, '?img_index=1', 'slide1', None),
+            # The index alone must not override yt-dlp's default playlist behaviour
+            'no flag': (False, '?img_index=3', None, None),
+            'no index': (True, '', None, None),
+            # Never silently download a different slide than the link named
+            'out of range': (True, '?img_index=99', None, 'ignoring img_index=99'),
+            'not a number': (True, '?img_index=x', None, None),
+        }
+        for name, (noplaylist, query, selected, warning) in cases.items():
+            with self.subTest(name), YoutubeDL({
+                    'quiet': True, 'noplaylist': noplaylist}, auto_init=False) as downloader:
+                extractor = InstagramHDRIE(downloader)
+                warnings = []
+                extractor.report_warning = lambda message, *_a, **_k: warnings.append(message)
+                extractor.to_screen = lambda *_args, **_kwargs: None
+                result = extractor._select_carousel_item(
+                    carousel(3), f'https://www.instagram.com/p/ABC/{query}', 'ABC')
+                if selected:
+                    self.assertEqual(result['id'], selected)
+                else:
+                    self.assertEqual(result['_type'], 'playlist')
+                    self.assertEqual(len(result['entries']), 3)
+                if warning:
+                    self.assertTrue(any(warning in item for item in warnings), warnings)
+
+        # A single media item is never a playlist, whatever the URL says
+        with YoutubeDL({'quiet': True, 'noplaylist': True}, auto_init=False) as downloader:
+            single = {'id': 'ABC', 'formats': []}
+            self.assertIs(InstagramHDRIE(downloader)._select_carousel_item(
+                single, 'https://www.instagram.com/p/ABC/?img_index=2', 'ABC'), single)
+
+    def test_img_index_selection_costs_no_extra_request(self):
+        media = {
+            'pk': '3000000000000000001', 'user': {'username': 'tester'},
+            'carousel_media': [{
+                'pk': f'300000000000000001{index}', 'media_type': 2,
+                'video_versions': [{
+                    'id': f'v{index}', 'url': f'https://cdn.example/{index}.mp4',
+                    'width': 720, 'height': 1280}],
+            } for index in range(1, 4)],
+        }
+        requests = []
+        with YoutubeDL({'quiet': True, 'noplaylist': True, 'getcomments': False},
+                       auto_init=False) as downloader:
+            extractor = InstagramHDRIE(downloader)
+            extractor.to_screen = lambda *_args, **_kwargs: None
+            extractor._download_media_info = lambda *args, **kwargs: (
+                requests.append(kwargs.get('mode')) or media)
+            result = extractor._extract_api('https://www.instagram.com/p/ABC123/?img_index=2')
+        self.assertNotEqual(result.get('_type'), 'playlist')
+        self.assertEqual(result['id'], PLUGIN_MODULE._pk_to_id('3000000000000000012'))
+        # Selecting before _enrich_formats keeps the supplemental lookup scoped to the
+        # chosen slide: the media request plus the one documented iOS check, not one
+        # request per slide
+        self.assertEqual(requests, [None, 'ios'])
+
     def test_an_undecodable_media_id_still_keeps_audio_and_sdr_formats(self):
         # id=None on both sides used to miss the id lookup and drop every
         # non-HDR format, so bv+ba had no audio to mux
@@ -662,8 +827,7 @@ class ManifestTests(unittest.TestCase):
                     converter.run(info)
                     self.assertEqual(source.read_bytes(), b'hevc')
                 else:
-                    with self.assertRaisesRegex(PostProcessingError, 'hevc_videotoolbox'):
-                        converter.run(info)
+                    assert_skipped(self, converter, info, 'hevc_videotoolbox')
                     self.assertEqual(source.read_bytes(), b'vp9')
                 self.assertEqual(used, expected)
 
@@ -938,7 +1102,9 @@ class ManifestTests(unittest.TestCase):
             if 'hevc_videotoolbox' in opts:
                 raise FFmpegPostProcessorError("Unknown encoder 'hevc_videotoolbox'")
             Path(out_path).write_bytes(b'hevc')
-            codecs[out_path] = {'codec_name': 'hevc', 'profile': 'Main 10'}
+            codecs[out_path] = {
+                'codec_name': 'hevc', 'profile': 'Main 10',
+                'codec_tag_string': 'hvc1' if 'hvc1' in opts else 'hev1'}
 
         converter.run_ffmpeg = run_ffmpeg
         with tempfile.TemporaryDirectory() as directory:
@@ -961,12 +1127,74 @@ class ManifestTests(unittest.TestCase):
             self.assertIn('hvc1', calls[-1])
             self.assertIn('-0:t', calls[-1])
 
-            codecs[mp4] = {'codec_name': 'hevc', 'profile': 'Main 10'}
+            codecs[mp4] = {'codec_name': 'hevc', 'profile': 'Main 10',
+                           'codec_tag_string': 'hvc1'}
             calls.clear()
             rerun = {**info, 'vcodec': 'vp09.02.40.10.01.09.18.09.00'}
             self.assertEqual(converter.run(rerun), ([], rerun))
             self.assertEqual((rerun['filepath'], rerun['ext'], rerun['vcodec']), (mp4, 'mp4', 'hevc'))
             self.assertEqual(calls, [])
+
+    def test_conversion_output_must_carry_the_hvc1_tag(self):
+        # The sample-entry tag is what decides whether QuickTime and Photos accept
+        # the file, and --ppa options are appended after the plugin's own -tag:v
+        verifier = InstagramHDRVerifyPP()
+        verifier.to_screen = lambda *_args, **_kwargs: None
+        for tag, accepted in (('hvc1', True), ('hev1', False), (None, False)):
+            with self.subTest(tag=tag):
+                verifier.get_metadata_object = lambda *_args, **_kwargs: {'streams': [dict({
+                    'codec_type': 'video', 'codec_name': 'hevc', 'profile': 'Main 10',
+                    'pix_fmt': 'yuv420p10le', 'color_primaries': 'bt2020',
+                    'color_transfer': 'arib-std-b67', 'color_space': 'bt2020nc',
+                }, **({'codec_tag_string': tag} if tag else {}))]}
+                # The read-only check stays tag-agnostic: native VP9/AV1 downloads in
+                # WebM have no meaningful codec tag
+                self.assertEqual(verifier._verify('video.mp4'), 'hevc')
+                if accepted:
+                    self.assertEqual(verifier._verify('video.mp4', expect_tag='hvc1'), 'hevc')
+                else:
+                    with self.assertRaisesRegex(PostProcessingError, 'hvc1 codec tag'):
+                        verifier._verify('video.mp4', expect_tag='hvc1')
+
+    def test_a_skipped_conversion_still_leaves_the_file_to_be_verified(self):
+        # Requesting the conversion used to switch the after_move check off even when
+        # the conversion never happened, so nothing probed the final file
+        with tempfile.TemporaryDirectory() as directory, YoutubeDL({
+                'quiet': True, 'postprocessors': [
+                    {'key': 'FFmpegVideoConvertor', 'preferedformat': 'mkv'}]}) as downloader:
+            source = Path(directory, 'video.mp4')
+            source.write_bytes(b'vp9')
+            info = hevc_info(source)
+            converter, warnings = fake_hevc_converter(downloader), []
+            converter.report_warning = warnings.append
+            self.assertEqual(converter.run(info), ([], info))
+            self.assertIn('recode-video', warnings[0])
+            self.assertNotIn('_instagram_hdr_hevc_done', info)
+
+            probed = []
+            verifier = InstagramHDRVerifyPP()
+            verifier.to_screen = verifier.report_warning = lambda *_args, **_kwargs: None
+            verifier._verify = lambda path, **_kwargs: probed.append(path) or 'vp9'
+            verifier.run(info)
+            self.assertEqual(probed, [str(source)])
+
+    def test_conversion_reports_the_encoder_and_the_size_change(self):
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory, 'video.webm')
+            source.write_bytes(b'vp9' * 1000)
+            messages = []
+            converter = fake_hevc_converter(
+                encode=lambda _src, dest, *_args: Path(dest).write_bytes(b'hevc'))
+            converter.to_screen = messages.append
+            converter._available_encoders = {'libx265'}
+            converter.run(hevc_info(source))
+            self.assertTrue(any('Encoding with libx265' in message for message in messages), messages)
+            self.assertTrue(any(
+                message.startswith('Converted with libx265 in') and '->' in message
+                for message in messages), messages)
+            # The skipped encoder is named too, instead of failing silently
+            self.assertTrue(any(
+                'Skipping hevc_videotoolbox' in message for message in messages), messages)
 
     def test_post_processors_follow_per_item_options(self):
         verifier, converter = InstagramHDRVerifyPP(), InstagramHDRHEVCPP()
@@ -977,7 +1205,7 @@ class ManifestTests(unittest.TestCase):
         with tempfile.NamedTemporaryFile() as output:
             info = {'_instagram_hdr': True, 'dynamic_range': 'HLG', 'filepath': output.name}
             converter.run(info)
-            verifier.run({**info, '_instagram_hdr_hevc': True})
+            verifier.run({**info, '_instagram_hdr_hevc_done': True})
             verifier.run({**info, '_instagram_hdr_verify': False})
 
     def test_hevc_pipeline_preserves_original_and_finishes_before_after_move(self):
@@ -1003,7 +1231,7 @@ class ManifestTests(unittest.TestCase):
                         self.assertEqual(stages, ['post_process'])
                         converter = next(pp for pp in downloader._pps['post_process']
                                          if isinstance(pp, InstagramHDRHEVCPP))
-                        converter._verify = lambda path: Path(path).read_bytes().decode()
+                        converter._verify = lambda path, **_kwargs: Path(path).read_bytes().decode()
                         converter._encode = lambda _src, dest, *_args: Path(dest).write_bytes(b'hevc')
                         printed = []
                         with mock.patch.object(downloader, '_forceprint', side_effect=lambda key, info: (
@@ -1038,14 +1266,13 @@ class ManifestTests(unittest.TestCase):
                 protected.write_bytes(b'previous download')
                 with YoutubeDL({'quiet': True, 'overwrites': False, 'keepvideo': True}, auto_init=False) as downloader:
                     converter = InstagramHDRHEVCPP(downloader)
-                    converter._verify = lambda _path: 'vp9'
+                    converter._verify = lambda _path, **_kwargs: 'vp9'
                     converter._encode = mock.Mock()
-                    with self.assertRaises(PostProcessingError):
-                        converter.run({
-                            '_instagram_hdr': True, '_instagram_hdr_hevc': True,
-                            '__finaldir': str(finaldir), 'dynamic_range': 'HLG',
-                            'filepath': str(source), 'ext': source.suffix[1:],
-                        })
+                    assert_skipped(self, converter, {
+                        '_instagram_hdr': True, '_instagram_hdr_hevc': True,
+                        '__finaldir': str(finaldir), 'dynamic_range': 'HLG',
+                        'filepath': str(source), 'ext': source.suffix[1:],
+                    }, 'already exists')
                     converter._encode.assert_not_called()
                     self.assertEqual(source.read_bytes(), b'vp9')
                     self.assertEqual(protected.read_bytes(), b'previous download')
@@ -1077,7 +1304,7 @@ class ManifestTests(unittest.TestCase):
                         if failure == 'encode':
                             raise FFmpegPostProcessorError('encoding failed')
 
-                    def verify(path):
+                    def verify(path, **_kwargs):
                         if failure == 'verify' and path != str(source):
                             raise PostProcessingError('verification failed')
                         return 'vp9' if path == str(source) else 'hevc'
@@ -1090,8 +1317,7 @@ class ManifestTests(unittest.TestCase):
                             with self.assertRaises(OSError):
                                 converter.run(info)
                     else:
-                        with self.assertRaises(PostProcessingError):
-                            converter.run(info)
+                        assert_skipped(self, converter, info, 'Not converting to HEVC')
                     self.assertEqual({path.name: path.read_bytes() for path in Path(directory).iterdir()}, originals)
                     self.assertEqual(info['filepath'], str(source))
 
@@ -1108,7 +1334,7 @@ class ManifestTests(unittest.TestCase):
                         })
                         info.update(filepath=str(source), ext='mp4', dynamic_range='HLG')
                         converter = InstagramHDRHEVCPP(downloader)
-                        converter._verify = mock.Mock(side_effect=lambda path: (
+                        converter._verify = mock.Mock(side_effect=lambda path, **_kwargs: (
                             'hevc' if Path(path).read_bytes() == b'hevc' else 'vp9'))
                         converter._encode = mock.Mock(side_effect=lambda _src, dest, *_args: Path(dest).write_bytes(b'hevc'))
                         deleted, _result = converter.run(info)
@@ -1173,8 +1399,7 @@ class ManifestTests(unittest.TestCase):
                     self.assertEqual(converter.run(hevc_info(source))[0], [str(source)])
                     self.assertEqual(existing.read_bytes(), b'hevc')
                 else:
-                    with self.assertRaisesRegex(PostProcessingError, 'force-overwrites'):
-                        converter.run(hevc_info(source))
+                    assert_skipped(self, converter, hevc_info(source), 'force-overwrites')
                     self.assertEqual((source.read_bytes(), existing.read_bytes()), (b'vp9', b'another video'))
 
     def test_hevc_output_keeps_dotted_names_without_an_extension(self):
@@ -1206,8 +1431,7 @@ class ManifestTests(unittest.TestCase):
                 info = hevc_info(source, __real_download=real_download)
                 converter = fake_hevc_converter(downloader)
                 if outcome == 'refused':
-                    with self.assertRaisesRegex(PostProcessingError, 'force-overwrites'):
-                        converter.run(info)
+                    assert_skipped(self, converter, info, 'force-overwrites')
                     self.assertEqual((source.read_bytes(), backup.read_bytes()), (b'vp9', b'stale backup'))
                     continue
                 deleted, info = converter.run(info)
@@ -1233,8 +1457,8 @@ class ManifestTests(unittest.TestCase):
                 YoutubeDL({'quiet': True, 'keepvideo': True}, auto_init=False) as downloader:
             source = Path(directory, 'video.mp4')
             source.write_bytes(b'vp9')
-            with self.assertRaisesRegex(PostProcessingError, 'appeared while encoding'):
-                fake_hevc_converter(downloader, encode).run(hevc_info(source))
+            assert_skipped(self, fake_hevc_converter(downloader, encode),
+                           hevc_info(source), 'appeared while encoding')
             self.assertEqual({path.name: path.read_bytes() for path in Path(directory).iterdir()},
                              {'video.mp4': b'vp9', 'video.orig.mp4': b'user data'})
 
@@ -1263,10 +1487,9 @@ class ManifestTests(unittest.TestCase):
 
                 converter = fake_hevc_converter(encode=encode)
                 if fail:
-                    converter._verify = lambda path: 'vp9' if path == str(source) else (_ for _ in ()).throw(
+                    converter._verify = lambda path, **_kwargs: 'vp9' if path == str(source) else (_ for _ in ()).throw(
                         PostProcessingError('Instagram HDR verification failed'))
-                    with self.assertRaises(PostProcessingError):
-                        converter.run(hevc_info(source))
+                    assert_skipped(self, converter, hevc_info(source), 'Not converting to HEVC')
                 else:
                     converter.run(hevc_info(source))
                 self.assertEqual(set(destinations), {str(stale)})
@@ -1292,14 +1515,15 @@ class ManifestTests(unittest.TestCase):
                 converter = fake_hevc_converter(encode=encode)
                 converter._available_encoders = available
                 converter.to_screen = messages.append
-                converter._verify = lambda path: {b'hevc': 'hevc', b'vp9': 'vp9'}.get(
+                converter._verify = lambda path, **_kwargs: {b'hevc': 'hevc', b'vp9': 'vp9'}.get(
                     Path(path).read_bytes()) or (_ for _ in ()).throw(PostProcessingError('not Main 10'))
                 if succeeds:
                     converter.run(hevc_info(source))
                     self.assertEqual(Path(directory, 'video.mp4').read_bytes(), b'hevc')
                 else:
-                    with self.assertRaisesRegex(PostProcessingError, 'hevc_videotoolbox.*libx265'):
-                        converter.run(hevc_info(source))
+                    warnings = assert_skipped(
+                        self, converter, hevc_info(source), 'hevc_videotoolbox')
+                    self.assertIn('libx265', warnings[-1])
                     self.assertEqual(source.read_bytes(), b'vp9')
                 self.assertEqual(used, expected)
                 self.assertEqual(any('failed' in message for message in messages), len(expected) > 1)
@@ -1499,10 +1723,10 @@ class ManifestTests(unittest.TestCase):
             converter._encode.assert_not_called()
             self.assertIn('force-overwrites', warnings[0])
             self.assertEqual(source.read_bytes(), b'older SDR download')
-            # A missing ffprobe is not "not HDR": the requested conversion must fail loudly
+            # A missing ffprobe must not fail the item either: that would strand the
+            # finished download in the temporary directory, unarchived
             converter.get_metadata_object = mock.Mock(side_effect=PostProcessingError('ffprobe not found'))
-            with self.assertRaisesRegex(PostProcessingError, 'ffprobe not found'):
-                converter.run(info)
+            assert_skipped(self, converter, info, 'ffprobe not found')
 
     def test_hevc_is_skipped_when_a_later_step_undoes_it(self):
         for postprocessor, reason in (({'key': 'FFmpegVideoConvertor', 'preferedformat': 'mkv'}, 'recode-video'),
@@ -1596,8 +1820,8 @@ class ManifestTests(unittest.TestCase):
                 mock.patch('os.link', side_effect=OSError(errno.ENOTSUP, 'no hard links')):
             source = Path(directory, 'video.mp4')
             source.write_bytes(b'vp9')
-            with self.assertRaisesRegex(PostProcessingError, 'appeared while encoding'):
-                fake_hevc_converter(downloader, encode).run(hevc_info(source))
+            assert_skipped(self, fake_hevc_converter(downloader, encode),
+                           hevc_info(source), 'appeared while encoding')
             self.assertEqual({path.name: path.read_bytes() for path in Path(directory).iterdir()},
                              {'video.mp4': b'vp9', 'video.orig.mp4': b'user data'})
 

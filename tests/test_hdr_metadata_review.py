@@ -144,6 +144,17 @@ class HDRMetadataReviewTests(unittest.TestCase):
           </Representation>
         </AdaptationSet></Period></MPD>''', None)
 
+    def test_a_generic_hdr_name_keeps_a_non_sdr_dynamic_range(self):
+        # yt-dlp only knows SDR/HDR10/HDR10+/HDR12/HLG/DV, so it renders no HDR column
+        # for the bare value and -S hdr ranks it below HLG. The value must still stay
+        # non-SDR, or the verify and HEVC post-processors stop running on it.
+        track = PLUGIN_MODULE._parse_manifest(
+            video_manifest('vp09.02.40.10', tag='dash_r2evevp9-hdr_q90'))[0]
+        fmt = PLUGIN_MODULE._video_format(track, 0)
+        self.assertEqual(fmt['dynamic_range'], 'HDR')
+        self.assertEqual(fmt['format_note'], 'DASH video, HDR')
+        self.assertTrue(fmt['format_id'].startswith('hdr-'))
+
     def test_hdr_text_in_adaptation_base_url_is_not_metadata(self):
         for url in (
             '<BaseURL>https://cdn.example/hdr/</BaseURL>',

@@ -8,26 +8,62 @@ from fractions import Fraction
 from typing import Any
 from urllib.parse import urlparse
 
-from yt_dlp.extractor.instagram import (
-    InstagramBaseIE,
-    InstagramIE,
-    InstagramStoryIE,
-    _id_to_pk,
-    _pk_to_id,
-)
-from yt_dlp.utils import (
-    ExtractorError,
-    float_or_none,
-    int_or_none,
-    parse_codecs,
-    traverse_obj,
-    url_or_none,
-)
-from yt_dlp_plugins.postprocessor.instagram_hdr import (
-    InstagramHDRHEVCPP,
-    InstagramHDRSelectionPP,
-    InstagramHDRVerifyPP,
-)
+import yt_dlp.version
+
+__version__ = '0.7.0'
+# The oldest yt-dlp whose private API this was tested against. A manually
+# installed wheel bypasses install_requires, so this is the only check there is.
+_MIN_YTDLP = (2026, 8, 19)
+
+# Reaching into yt-dlp's private API is what makes HDR possible here, so say so
+# plainly when a rename breaks it: yt-dlp prints only the last traceback frame,
+# and the user would otherwise just see "HDR stopped working".
+try:
+    from yt_dlp.extractor.instagram import (
+        InstagramBaseIE,
+        InstagramIE,
+        InstagramStoryIE,
+        _id_to_pk,
+        _pk_to_id,
+    )
+    from yt_dlp.utils import (
+        ExtractorError,
+        float_or_none,
+        int_or_none,
+        parse_codecs,
+        parse_qs,
+        traverse_obj,
+        url_or_none,
+    )
+except ImportError as error:
+    raise ImportError(
+        f'yt-dlp-instagram-hdr {__version__} could not load yt-dlp internals ({error}). '
+        f'It needs yt-dlp {".".join(map(str, _MIN_YTDLP))} or newer; update the plugin '
+        'or pin yt-dlp to a version it supports.') from error
+
+try:
+    from yt_dlp_plugins.postprocessor.instagram_hdr import (
+        InstagramHDRHEVCPP,
+        InstagramHDRSelectionPP,
+        InstagramHDRVerifyPP,
+    )
+except ImportError as error:
+    raise ImportError(
+        f'yt-dlp-instagram-hdr {__version__} could not load its own post-processors '
+        f'({error}). Check for a second, mismatched copy of this plugin in your '
+        'yt-dlp plugin directories.') from error
+
+_TRUE_VALUES = {'', '1', 'true', 'yes', 'on'}
+_FALSE_VALUES = {'0', 'false', 'no', 'off'}
+_KNOWN_ARGS = {
+    'api', 'verify', 'hevc', 'hevc_encoder', 'disable', 'include_xhe_aac', 'images',
+}
+_PLUGIN_NAMESPACES = {'instagramhdr', 'instagramhdrstory'}
+# yt-dlp's documented instagram:app_id accepts 'web'/'ios' or the id itself
+_APP_ID_MODES = {
+    'web': 'web', 'ios': 'ios',
+    **{app_id: mode for mode, app_id in InstagramBaseIE._APP_IDS.items()},
+}
 
 
 _IOS_USER_AGENT = (
@@ -426,7 +462,23 @@ class _InstagramHDRMixin:
 
     def _api_mode(self):
         values = self._plugin_configuration_arg('api')
-        mode = values[-1] if values else 'auto'
+        if values:
+            mode = values[-1]
+        else:
+            # These extractors run ahead of the native ones, so yt-dlp's documented
+            # instagram:app_id would otherwise be a no-op. Route it through the
+            # plugin's own mode so the app id, host, User-Agent and impersonation
+            # gate stay consistent; instagramhdr:api still wins when both are given.
+            native = (self._configuration_arg('app_id', [None], ie_key='Instagram')[0]
+                      if self._downloader is not None else None)
+            mode = _APP_ID_MODES.get(native)
+            if mode is None:
+                if native is not None:
+                    self.report_warning(
+                        f'instagram:app_id={native} is not supported by the HDR plugin; '
+                        'use instagramhdr:api=web or instagramhdr:api=ios '
+                        '(continuing with the web API)', only_once=True)
+                mode = 'auto'
         if mode not in {'auto', 'web', 'ios'}:
             raise ExtractorError('instagramhdr:api must be auto, web or ios', expected=True)
         return mode
@@ -512,9 +564,13 @@ class _InstagramHDRMixin:
 
     @staticmethod
     def _restricted_url(url):
-        return bool(re.match(
+        path = urlparse(url or '').path
+        # Instagram bounces a throttled or de-authenticated session to the site root;
+        # yt-dlp's own InstagramBaseIE._is_login_redirect treats that exactly like
+        # /accounts/login. Only '/' -- an empty path means there was no response URL.
+        return path == '/' or bool(re.match(
             r'^/(?:accounts/(?:login|suspended|disabled)|challenge|checkpoint|consent)(?:/|$)',
-            urlparse(url or '').path))
+            path))
 
     def _request_webpage(self, url_or_request, video_id, note=None, errnote=None, fatal=True, **kwargs):
         self._check_access()
@@ -586,12 +642,58 @@ class _InstagramHDRMixin:
         values = self._plugin_configuration_arg(key)
         if not values:
             return default
-        return values[-1] not in {'0', 'false', 'no', 'off'}
+        value = values[-1]
+        if value in _TRUE_VALUES:
+            return True
+        if value in _FALSE_VALUES:
+            return False
+        # Silently reading 'flase' as true re-encoded files the user asked to keep
+        raise ExtractorError(
+            f'instagramhdr:{key} must be one of {", ".join(sorted(_TRUE_VALUES | _FALSE_VALUES) [1:])}'
+            ' (or given with no value)', expected=True)
+
+    def _validate_plugin_args(self):
+        all_args = self.get_param('extractor_args') or {}
+        namespaces = {'instagramhdr', self.ie_key().lower()}
+        unknown = {
+            key for namespace in namespaces
+            for key in traverse_obj(all_args, (namespace, {dict})) or {}
+        } - _KNOWN_ARGS
+        if unknown:
+            self.report_warning(
+                f'Ignoring unknown instagramhdr option(s): {", ".join(sorted(unknown))}; '
+                'see the README for the supported options', only_once=True)
+        mistyped = {
+            namespace for namespace in all_args
+            if namespace.startswith('instagramhdr') and namespace not in _PLUGIN_NAMESPACES
+        }
+        if mistyped:
+            self.report_warning(
+                f'Ignoring unknown extractor-args key(s): {", ".join(sorted(mistyped))}; '
+                f'this plugin reads {" and ".join(sorted(_PLUGIN_NAMESPACES))}', only_once=True)
+        # Fail fast on a bad value, before any network request
+        self._api_mode()
+        self._hevc_encoder()
+        for key in _KNOWN_ARGS - {'api', 'hevc_encoder'}:
+            self._plugin_flag(key)
 
     def _debug(self, message):
-        # Diagnostics must never crash an extractor built without a downloader
-        if self._downloader is not None:
+        # Diagnostics must never crash an extractor whose downloader is absent or a stub
+        if callable(getattr(self._downloader, 'write_debug', None)):
             self.write_debug(message)
+
+    def _warn_outdated_ytdlp(self):
+        # Parsed defensively: a nightly is 2026.11.23.232805 and a fork may use
+        # anything at all, and a version string must never stop the plugin working
+        try:
+            running = tuple(int(part) for part in yt_dlp.version.__version__.split('.')[:3])
+        except (AttributeError, ValueError):
+            return
+        if running < _MIN_YTDLP:
+            self.report_warning(
+                f'yt-dlp {yt_dlp.version.__version__} is older than the '
+                f'{".".join(map(str, _MIN_YTDLP))} this plugin needs; HDR extraction may '
+                'fail in confusing ways. Update yt-dlp.', only_once=True)
 
     def _plugin_value(self, key, default=None):
         values = self._plugin_configuration_arg(key)
@@ -656,6 +758,10 @@ class _InstagramHDRMixin:
         return self._plugin_flag('verify', default=True)
 
     def _real_initialize(self):
+        # Printed even on the disable and no-cookie paths, so the README's "include
+        # the yt-dlp/plugin versions" instruction is satisfiable from --verbose
+        self._debug(f'instagram_hdr plugin {__version__}')
+        self._warn_outdated_ytdlp()
         self._check_access()
         if self._plugin_flag('disable'):
             self._fallback_to_native = True
@@ -667,8 +773,11 @@ class _InstagramHDRMixin:
         # item that happens to carry an HDR ladder
         self._hevc_encoder()
 
-        cookies = self._get_cookies(self._BASE_URL)
-        if not cookies.get('sessionid'):
+        self._validate_plugin_args()
+
+        # _is_logged_in is the base class's own definition, keyed on
+        # _AUTH_COOKIE_NAME, so a renamed session cookie cannot silently disable HDR
+        if not self._is_logged_in:
             self._fallback_to_native = True
             self.report_warning(
                 'Authenticated Instagram cookies were not supplied; HDR formats are '
@@ -813,11 +922,41 @@ class InstagramHDRIE(_InstagramHDRMixin, InstagramIE):
         # Keep the session intact if a request is rejected. The native extractor
         # clears sessionid on login redirects and continues with more requests.
         video_id = self._match_id(url)
-        media_id = _id_to_pk(video_id)
+        try:
+            # _VALID_URL's id group admits characters outside the base-64 table,
+            # e.g. a trailing '.' from a link pasted out of a sentence
+            media_id = _id_to_pk(video_id)
+        except (KeyError, TypeError, ValueError) as error:
+            raise ExtractorError(
+                f'{video_id!r} is not a valid Instagram shortcode', expected=True) from error
         item = self._download_media_info(media_id, video_id)
         if not item:
-            raise ExtractorError('Instagram returned no media item')
-        return self._enrich_formats(self._extract_product(item), media_id, video_id)
+            # Deleted or not visible to this account is ordinary, not a bug to report
+            raise ExtractorError(
+                'Instagram returned no media item; it may have been deleted or is not '
+                'visible to this account', expected=True)
+        result = self._select_carousel_item(self._extract_product(item), url, video_id)
+        return self._enrich_formats(result, media_id, video_id)
+
+    def _select_carousel_item(self, result, url, video_id):
+        # Share links to a single carousel slide carry ?img_index=N (1-based, and it
+        # counts photo slides too). Honour it only with --no-playlist, so pasting a
+        # browser URL still downloads the whole post and --playlist-items keeps working.
+        if result.get('_type') != 'playlist':
+            return result
+        entries = traverse_obj(result, ('entries', ..., {dict}))
+        index = int_or_none(traverse_obj(parse_qs(url), ('img_index', -1)))
+        if not index or not 1 <= index <= len(entries):
+            if index:
+                # Never silently download a different slide than the link named
+                self.report_warning(
+                    f'This post has {len(entries)} item(s); ignoring img_index={index} '
+                    'from the URL')
+            return result
+        if self._yes_playlist(video_id, f'{video_id}#{index}',
+                              playlist_label='carousel', video_label='carousel item'):
+            return result
+        return entries[index - 1]
 
 
 class InstagramHDRStoryIE(_InstagramHDRMixin, InstagramStoryIE):

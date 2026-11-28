@@ -142,7 +142,9 @@ deliberately and log in there first. Replace `VIDEO_URL` with a Reel
 (`/reel/`, `/reels/`), post (`/p/`), IGTV (`/tv/`, which is also where
 `instagram://media?id=` resolves) or Story (`/stories/`) URL, keeping the
 quotes. `instagram.com/share/...` links are not supported by yt-dlp; open one in
-a browser and use the canonical URL it lands on.
+a browser and use the canonical URL it lands on. A link to one slide of a
+carousel carries `?img_index=N`; with `--no-playlist` that slide alone is
+downloaded, and without it the whole post is, as yt-dlp does elsewhere.
 `--cookies-from-browser chrome` is still supported;
 to select a Chrome profile explicitly, use `--cookies-from-browser
 "chrome:PROFILE_DIRECTORY"`, replacing `PROFILE_DIRECTORY` with that profile's
@@ -159,7 +161,9 @@ yt-dlp --cookies-from-browser chrome "VIDEO_URL"
 yt-dlp selects the best available formats and merges video/audio when needed.
 Merging is not re-encoding: an `.mp4` can still contain VP9 or AV1 video.
 The `HDR verified` message is a read-only metadata check, not a conversion; if the
-check fails, a warning is printed and the download is kept.
+check fails, a warning is printed and the download is kept. It also runs when the
+HEVC conversion was enabled but skipped, so the file that is actually produced is
+always the one that gets checked.
 
 Apple's players (QuickTime, Photos, iPhone and iPad) cannot play VP9 in MP4, which
 is how Instagram delivers HDR. For files that play and save on Apple devices,
@@ -171,7 +175,13 @@ List available formats with `-F`:
 yt-dlp -F --cookies-from-browser chrome "VIDEO_URL"
 ```
 
-Plugin HDR formats have IDs starting with `hdr-`. To explicitly select separate
+Plugin HDR formats have IDs starting with `hdr-`. Their `dynamic_range` is `HLG`
+or `HDR10` when the manifest states the transfer characteristic, and a bare `HDR`
+for a 10-bit BT.2020 rendition whose transfer it does not state. yt-dlp only
+understands `SDR`/`HDR10`/`HDR10+`/`HDR12`/`HLG`/`DV`, so for that bare value it
+leaves the `-F` HDR column empty and `-S hdr` ranks it below `HLG`. Select with
+`-f "bv*[dynamic_range!=SDR]+ba/b"` rather than `[dynamic_range=HLG]`, which
+would miss those renditions; the format ID and `format_note` still say `hdr`. To explicitly select separate
 video and audio streams:
 
 ```shell
@@ -205,6 +215,12 @@ browser cookies and carries the account risk described above. Use `instagramhdr:
 extraction to the web API. Neither mode fabricates device IDs or random telemetry.
 Changing headers cannot make authenticated automation indistinguishable from
 normal browsing.
+
+yt-dlp's own `instagram:app_id` is honoured when `instagramhdr:api` is unset:
+`web`, `ios` or either of those two application IDs selects the matching mode, so
+the application ID, host, user agent and impersonation setting stay consistent.
+`instagramhdr:api` takes precedence when both are given, and any other
+application ID prints a warning and uses the web API.
 
 Metadata requests made by this plugin are spaced by two seconds by default,
 shared between Reels and Stories in the same yt-dlp run. Use yt-dlp's
@@ -316,6 +332,12 @@ size than VideoToolbox, at a much slower speed:
 yt-dlp --cookies-from-browser chrome --extractor-args "instagramhdr:hevc;hevc_encoder=x265" "VIDEO_URL"
 ```
 
+When the conversion cannot run — no usable HEVC encoder, no `ffprobe`, a file in
+the way, or an encode that fails — a warning says why and the HDR download is
+kept as it is, with its `--download-archive` entry. The output must also carry
+the `hvc1` codec tag that Apple players require: if extra `--ppa` options
+override it, the conversion is refused rather than reported as verified.
+
 After a successful conversion the original is deleted, like with
 `--recode-video`, unless:
 
@@ -346,8 +368,10 @@ cannot play.
 `view_count` is filled from Instagram's play count when the API does not report
 views, which is the usual case for Reels and Stories.
 
-These `instagramhdr` options apply to Reels, posts, IGTV, and Stories. Boolean values
-can be disabled explicitly, for example `instagramhdr:hevc=false`. To combine
+These `instagramhdr` options apply to Reels, posts, IGTV, and Stories. Boolean
+options accept `1`/`true`/`yes`/`on` and `0`/`false`/`no`/`off`, or no value at
+all (which means true); any other value is an error rather than a silent `true`,
+and an unknown option name or namespace prints a warning naming it. To combine
 options, separate them with semicolons inside the same quoted argument:
 
 ```shell
@@ -385,6 +409,9 @@ yt-dlp --load-info-json FILE --use-postprocessor "InstagramHDRSelection:when=vid
 - **Old plugin still loaded:** remove duplicate copies of this plugin and check
   the plugin paths in `yt-dlp --verbose -F --cookies-from-browser chrome "VIDEO_URL"`.
   A manually installed wheel may take precedence over a pip installation.
+
+`yt-dlp --verbose` prints the plugin version, and a yt-dlp older than this
+plugin supports prints a warning instead of failing in confusing ways.
 
 When reporting a problem, include the yt-dlp/plugin versions and the command
 used. Redact cookies, credentials, private URLs and other personal data from logs.

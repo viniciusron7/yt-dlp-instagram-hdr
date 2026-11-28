@@ -4,6 +4,7 @@ import functools
 import os
 import re
 import subprocess
+import time
 
 from yt_dlp.postprocessor.common import PostProcessor
 from yt_dlp.postprocessor.ffmpeg import FFmpegPostProcessor, resolve_mapping
@@ -11,6 +12,7 @@ from yt_dlp.utils import (
     MEDIA_EXTENSIONS,
     Popen,
     PostProcessingError,
+    format_bytes,
     prepend_extension,
     replace_extension,
 )
@@ -73,8 +75,11 @@ class InstagramHDRVerifyPP(FFmpegPostProcessor):
     """Verify the final, already-muxed file with ffprobe."""
 
     def run(self, info):
-        # Items being converted are verified by InstagramHDRHEVCPP instead
-        if info.get('_instagram_hdr_verify', True) and not info.get('_instagram_hdr_hevc'):
+        # Items that InstagramHDRHEVCPP actually probed are already verified. Keying
+        # off the *request* instead meant that every path which skips the conversion
+        # (--recode-video, -x, an SDR source, a missing encoder) silently lost the
+        # verification the user had switched on.
+        if info.get('_instagram_hdr_verify', True) and not info.get('_instagram_hdr_hevc_done'):
             path = self._hdr_path(info, 'HDR verification')
             if path:
                 try:
@@ -119,7 +124,7 @@ class InstagramHDRVerifyPP(FFmpegPostProcessor):
             if not (stream.get('disposition') or {}).get('attached_pic')
         ), (0, None))
 
-    def _verify(self, path):
+    def _verify(self, path, expect_tag=None):
         _, video = self._main_video(path)
         if not video:
             raise _NotHDRError('Instagram HDR verification failed: no video stream')
@@ -130,6 +135,7 @@ class InstagramHDRVerifyPP(FFmpegPostProcessor):
         primaries = video.get('color_primaries')
         transfer = video.get('color_transfer')
         color_space = video.get('color_space')
+        tag = video.get('codec_tag_string')
 
         ten_bit = bool(re.search(r'(?:p10|p010)', pixel_format, re.IGNORECASE))
         hdr_metadata = (
@@ -142,10 +148,19 @@ class InstagramHDRVerifyPP(FFmpegPostProcessor):
                 'Instagram HDR verification failed: '
                 f'codec={codec}, profile={profile}, pix_fmt={pixel_format}, '
                 f'primaries={primaries}, transfer={transfer}, colorspace={color_space}')
+        if expect_tag is not None and tag != expect_tag:
+            # The sample-entry tag is what actually decides whether QuickTime and
+            # Photos accept the file, and extra --ppa options are appended after the
+            # plugin's own -tag:v, so they can override it. Not a _NotHDRError: a
+            # requested conversion must fail loudly rather than be skipped.
+            raise PostProcessingError(
+                f'Instagram HDR verification failed: expected the {expect_tag} codec tag '
+                f'for Apple playback, got {tag}')
 
         self.to_screen(
             f'HDR verified: {codec} {profile}, {pixel_format}, '
-            f'{primaries}, {transfer}, {color_space}')
+            f'{primaries}, {transfer}, {color_space}'
+            + (f', {tag}' if expect_tag is not None else ''))
         return codec
 
 
@@ -173,15 +188,27 @@ class InstagramHDRHEVCPP(InstagramHDRVerifyPP):
             self.report_warning(f'Not converting to HEVC: {undone}')
             return [], info
         try:
-            codec = self._verify(path)
+            return self._convert_item(info, path)
         except _NotHDRError as error:
             # Keep the download (and its --download-archive entry), as the read-only check does
+            # The file was probed, so the after_move check would only repeat this
+            info['_instagram_hdr_hevc_done'] = True
             self.report_warning(
                 f'Not converting to HEVC: {error}. If "{path}" is an earlier download, '
                 'pass --force-overwrites to download it again')
-            return [], info
+        except PostProcessingError as error:
+            # The download itself succeeded. A missing encoder, a missing ffprobe or a
+            # file in the way must not fail the item: that skips its --download-archive
+            # entry and strands the file in the temporary directory, so every re-run
+            # repeats the download and the failure.
+            self.report_warning(f'Not converting to HEVC: {error}')
+        return [], info
+
+    def _convert_item(self, info, path):
+        codec = self._verify(path)
         if codec == 'hevc':  # e.g. converted on a previous run
             info['vcodec'] = 'hevc'
+            info['_instagram_hdr_hevc_done'] = True
             return [], info
 
         # WebM can't hold HEVC and Photos won't import MKV, so the result is MP4 (a later
@@ -195,22 +222,33 @@ class InstagramHDRHEVCPP(InstagramHDRVerifyPP):
         # An MP4 is replaced in place, so keeping its original needs a *.orig.mp4 copy
         original_path = prepend_extension(path, 'orig') if out_path == path and keep else path
 
-        # Like yt-dlp itself, never replace an existing video file without --force-overwrites
+        # Like yt-dlp itself, never replace an existing video file without
+        # --force-overwrites. Skipping the conversion protects that file just as well
+        # as failing the item would, and keeps the download, its move out of the
+        # temporary directory and its --download-archive entry.
         targets = [out_path, os.path.join(final_dir, os.path.basename(out_path))]
         if keep:
             targets += [original_path, os.path.join(final_dir, os.path.basename(original_path))]
-        for target in targets:
-            if not force and os.path.abspath(target) != os.path.abspath(path) and os.path.lexists(target):
-                raise PostProcessingError(
-                    f'Not converting to HEVC: "{target}" already exists; '
-                    'move it away or pass --force-overwrites')
+        collision = next((
+            target for target in targets
+            if not force and os.path.abspath(target) != os.path.abspath(path)
+            and os.path.lexists(target)), None)
+        if collision:
+            self.report_warning(
+                f'Not converting to HEVC: "{collision}" already exists; '
+                'move it away or pass --force-overwrites')
+            return [], info
 
         # Fixed and visible, like yt-dlp's own temporary files, so a killed run leaves at most
         # this file, and the next run overwrites and removes it
         temp_path = prepend_extension(out_path, 'temp')
+        # Measured before the encode: when out_path == path the os.replace overwrites
+        # the source, and _back_up's rename fallback moves it away
+        source_size = os.path.getsize(path)
+        started = time.monotonic()
         self.to_screen(f'Converting HDR video to HEVC: "{out_path}"')
         try:
-            self._convert(path, temp_path, info.get('_instagram_hdr_hevc_encoder'))
+            encoder = self._convert(path, temp_path, info.get('_instagram_hdr_hevc_encoder'))
             backup = self._back_up(path, original_path, force) if original_path != path else None
             try:
                 os.replace(temp_path, out_path)
@@ -224,7 +262,10 @@ class InstagramHDRHEVCPP(InstagramHDRVerifyPP):
             if os.path.lexists(temp_path):
                 os.remove(temp_path)
 
-        info.update(filepath=out_path, ext='mp4', vcodec='hevc')
+        self.to_screen(
+            f'Converted with {encoder} in {time.monotonic() - started:.0f}s: '
+            f'{format_bytes(source_size)} -> {format_bytes(os.path.getsize(out_path))}')
+        info.update(filepath=out_path, ext='mp4', vcodec='hevc', _instagram_hdr_hevc_done=True)
         if not keep:
             return ([] if original_path == out_path else [original_path]), info
         if self.get_param('keepvideo'):
@@ -250,16 +291,19 @@ class InstagramHDRHEVCPP(InstagramHDRVerifyPP):
         for encoder, *options in encoders:
             if self._available_encoders and encoder not in self._available_encoders:
                 errors.append(f'{encoder} is not in this FFmpeg build')
+                self.to_screen(f'Skipping {encoder}: not in this FFmpeg build')
                 continue
             try:
+                self.to_screen(f'Encoding with {encoder}')
                 self._encode(path, temp_path, encoder, *options)
-                # Extra FFmpeg options can override the encoder. HDR metadata alone
-                # cannot establish that the requested HEVC conversion succeeded.
-                codec = self._verify(temp_path)
+                # Extra FFmpeg options can override the encoder and its sample-entry
+                # tag. HDR metadata alone cannot establish that the requested HEVC
+                # conversion succeeded, or that Apple players will accept the result.
+                codec = self._verify(temp_path, expect_tag='hvc1')
                 if codec != 'hevc':
                     raise PostProcessingError(
                         f'HEVC conversion verification failed: expected hevc, got {codec}')
-                return
+                return encoder
             except PostProcessingError as error:
                 errors.append(f'{encoder}: {error}')
                 self.to_screen(f'HEVC encoding with {encoder} failed: {error}')
