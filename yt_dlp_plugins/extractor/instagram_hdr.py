@@ -35,14 +35,22 @@ _IOS_USER_AGENT = (
     'scale=2.00; 2048x2732; 674117118) AppleWebKit/420+'
 )
 
+# `[^>]*(?<!/)` makes an empty `<Representation .../>` fail to match instead of
+# running on to the next sibling's `</Representation>`, which paired one
+# rendition's attributes with another one's BaseURL.
 _REPRESENTATION_RE = re.compile(
-    r'<Representation\b(?P<attrs>[^>]*)>(?P<body>.*?)</Representation\s*>',
+    r'<Representation\b(?P<attrs>[^>]*(?<!/))>(?P<body>.*?)</Representation\s*>',
     re.IGNORECASE | re.DOTALL,
 )
 _ADAPTATION_RE = re.compile(
-    r'<AdaptationSet\b(?P<attrs>[^>]*)>(?P<body>.*?)</AdaptationSet\s*>',
+    r'<AdaptationSet\b(?P<attrs>[^>]*(?<!/))>(?P<body>.*?)</AdaptationSet\s*>',
     re.IGNORECASE | re.DOTALL,
 )
+_SELF_CLOSING_ELEMENT_RE = re.compile(
+    r'<(?:Representation|AdaptationSet)\b[^>]*/>',
+    re.IGNORECASE | re.DOTALL,
+)
+_COMMENT_RE = re.compile(r'<!--.*?-->', re.DOTALL)
 _BASE_URL_RE = re.compile(
     r'<BaseURL\b[^>]*>(?P<url>.*?)</BaseURL\s*>',
     re.IGNORECASE | re.DOTALL,
@@ -114,7 +122,11 @@ def _cicp_details(text: str) -> dict[str, int]:
     for match in _PROPERTY_RE.finditer(text):
         attrs = _parse_attributes(match.group('attrs'))
         scheme = attrs.get('schemeIdUri', '').lower()
-        value = _int_value(attrs.get('value'))
+        # A missing or non-numeric value must behave like an absent property.
+        # _int_value's 0 would read as CICP 0 (reserved) and reject the track.
+        value = int_or_none(attrs.get('value'))
+        if value is None:
+            continue
         if 'colourprimaries' in scheme or 'colorprimaries' in scheme:
             details['primaries'] = value
         elif 'transfercharacteristics' in scheme:
@@ -130,8 +142,10 @@ def _hdr_kind(attrs: dict[str, str], context: str) -> str | None:
         return None
 
     cicp = _cicp_details(context)
-    primaries = codec['primaries'] or cicp.get('primaries')
-    transfer = codec['transfer'] or cicp.get('transfer')
+    # `or` would treat a signalled 0 as absent and fall through to the CICP
+    # properties; 0 is reserved, so it must be kept and rejected below.
+    primaries = codec['primaries'] if codec['primaries'] is not None else cicp.get('primaries')
+    transfer = codec['transfer'] if codec['transfer'] is not None else cicp.get('transfer')
     tag = ' '.join((attrs.get('FBEncodingTag', ''), attrs.get('id', ''), context)).lower()
 
     # Explicit colour metadata takes precedence over stale encoding names.
@@ -152,9 +166,22 @@ def _hdr_kind(attrs: dict[str, str], context: str) -> str | None:
 
     if primaries not in {None, 9}:
         return None
-    if primaries is None and not re.search(r'hdr|hlg|pq', tag, re.IGNORECASE):
-        return None
+    # No further tag requirement: every branch above either read an explicit
+    # transfer characteristic or already matched an hdr/hlg/pq name, so an extra
+    # name check could only reject HDR the manifest states outright (and made
+    # the arib-std-b67 and smpte2084 branches unreachable).
     return transfer_kind
+
+
+def _format_identity(fmt: dict[str, Any]) -> tuple[Any, ...]:
+    # Instagram signs the same CDN object differently in every API response and
+    # serves it from several edge hosts, and it lists one rendition under
+    # multiple `video_versions` entries. Comparing whole URLs therefore keeps
+    # the same file two or three times, which shows up as duplicated format IDs
+    # and lets -f pick a redundant progressive copy. The CDN path identifies the
+    # object; the resolution still separates renditions if a path is ever reused.
+    parsed = urlparse(fmt.get('url') or '')
+    return (parsed.path or fmt.get('url'), fmt.get('width'), fmt.get('height'))
 
 
 def _decode_base_url(value: str) -> str:
@@ -170,6 +197,10 @@ def _decode_base_url(value: str) -> str:
 
 
 def _parse_manifest(manifest: str) -> list[dict[str, Any]]:
+    # A commented-out <Representation> would otherwise become a selectable
+    # format, and comment text would feed the name-based HDR heuristic in
+    # _hdr_kind. yt-dlp's own ElementTree-based parser discards comments.
+    manifest = _COMMENT_RE.sub('', manifest)
     tracks = []
     adaptations = list(_ADAPTATION_RE.finditer(manifest))
     blocks = [
@@ -178,7 +209,11 @@ def _parse_manifest(manifest: str) -> list[dict[str, Any]]:
     ] or [({}, manifest)]
 
     for adaptation_attrs, body in blocks:
-        adaptation_context = _BASE_URL_RE.sub('', _REPRESENTATION_RE.sub('', body))
+        # Also drop empty elements, which _REPRESENTATION_RE no longer matches:
+        # a ghost rendition's FBEncodingTag must not drive its siblings' HDR
+        # detection.
+        adaptation_context = _BASE_URL_RE.sub(
+            '', _SELF_CLOSING_ELEMENT_RE.sub('', _REPRESENTATION_RE.sub('', body)))
         for match in _REPRESENTATION_RE.finditer(body):
             attrs = {**adaptation_attrs, **_parse_attributes(match.group('attrs'))}
             base_url = _BASE_URL_RE.search(match.group('body'))
@@ -260,6 +295,14 @@ def _audio_format(track: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _has_video(product_media: dict[str, Any]) -> bool:
+    return bool(
+        product_media.get('media_type') == 2
+        or product_media.get('video_versions')
+        or product_media.get('video_dash_manifest')
+    )
+
+
 def _media_entries(info: dict[str, Any]) -> list[dict[str, Any]]:
     if info.get('_type') == 'playlist':
         return [entry for entry in info.get('entries') or [] if isinstance(entry, dict)]
@@ -299,32 +342,46 @@ def _merge_native_formats(
         include_xhe_aac: bool = False) -> list[str]:
     # Merge locally parsed formats, including complementary API responses.
     # A progressive file cannot replace an audio-only track for bv+ba.
+    info_entries = _media_entries(info)
+    native_entries = _media_entries(native_info)
     native_by_id = {
         str(entry['id']): entry
-        for entry in _media_entries(native_info) if entry.get('id') is not None
+        for entry in native_entries if entry.get('id') is not None
     }
+    # An undecodable pk leaves id=None on both sides, and an id lookup would then
+    # miss and drop the item's SDR, audio and progressive formats entirely. Pair
+    # by position only when the two responses line up one to one, so a carousel
+    # or Story entry still cannot borrow another item's audio.
+    positional = len(info_entries) == len(native_entries)
     missing = []
 
-    for entry in _media_entries(info):
+    for index, entry in enumerate(info_entries):
         # Pair by id so carousel or Story entries cannot borrow another item's audio.
+        if entry.get('id') is not None:
+            native_entry = native_by_id.get(str(entry['id']))
+        elif positional and native_entries[index].get('id') is None:
+            native_entry = native_entries[index]
+        else:
+            native_entry = None
         native_formats = [dict(fmt) for fmt in traverse_obj(
-            native_by_id, (str(entry.get('id')), 'formats', ..., {dict}))]
+            native_entry, ('formats', ..., {dict}))]
         if native_formats:
             formats = list(entry.get('formats') or [])
-            urls = {fmt['url'] for fmt in formats if fmt.get('url')}
+            seen = {_format_identity(fmt) for fmt in formats if fmt.get('url')}
             for fmt in native_formats:
-                if fmt.get('url') and fmt['url'] in urls:
+                identity = _format_identity(fmt)
+                if fmt.get('url') and identity in seen:
                     continue
                 formats.append(fmt)
                 if fmt.get('url'):
-                    urls.add(fmt['url'])
+                    seen.add(identity)
             entry['formats'] = formats
-            native_entry = native_by_id[str(entry.get('id'))]
             if native_entry.get('_instagram_hdr') and not entry.get('_instagram_hdr'):
                 entry.update({key: native_entry[key] for key in (
                     '_instagram_hdr', '_instagram_hdr_verify', '_instagram_hdr_hevc',
-                    '_format_sort_fields') if key in native_entry})
-        else:
+                    '_instagram_hdr_hevc_encoder', '_format_sort_fields')
+                    if key in native_entry})
+        elif native_entry is None:
             missing.append(str(entry.get('id')))
         formats = entry.get('formats') or []
         # Quality ranks must cover the combined HDR ladder, not each response's
@@ -431,7 +488,9 @@ class _InstagramHDRMixin:
             _InstagramHDRMixin._extract_product_media(self, media)
             for media in media_items if traverse_obj(media, ('pk', {_pk_to_id})) in ids
         ]}
-        _merge_native_formats(result, supplemental, include_xhe_aac)
+        if unpaired := _merge_native_formats(result, supplemental, include_xhe_aac):
+            self._debug(
+                f'No supplemental formats paired for media id(s): {", ".join(unpaired)}')
         return result
 
     @property
@@ -529,6 +588,70 @@ class _InstagramHDRMixin:
             return default
         return values[-1] not in {'0', 'false', 'no', 'off'}
 
+    def _debug(self, message):
+        # Diagnostics must never crash an extractor built without a downloader
+        if self._downloader is not None:
+            self.write_debug(message)
+
+    def _plugin_value(self, key, default=None):
+        values = self._plugin_configuration_arg(key)
+        return values[-1] if values else default
+
+    def _hevc_encoder(self):
+        encoder = self._plugin_value('hevc_encoder', 'auto')
+        if encoder not in {'auto', 'videotoolbox', 'x265'}:
+            raise ExtractorError(
+                'instagramhdr:hevc_encoder must be auto, videotoolbox or x265', expected=True)
+        return encoder
+
+    def _image_fallback(self, result):
+        # A photo reaches yt-dlp with no formats at all, which it reports as
+        # "No video formats found!" plus a bug-report notice and a non-zero exit
+        # (so one photo in a carousel fails the whole post), and Story photos were
+        # dropped without a trace. Offer the largest still image instead;
+        # instagramhdr:images=false restores the previous behaviour.
+        if result.get('formats') or not self._plugin_flag('images', default=True):
+            return result
+        thumbnail = max(
+            (thumb for thumb in result.get('thumbnails') or ()
+             if url_or_none(thumb.get('url'))),
+            key=lambda thumb: ((int_or_none(thumb.get('width')) or 0)
+                               * (int_or_none(thumb.get('height')) or 0)),
+            default=None)
+        if not thumbnail:
+            return result
+        # The download now *is* the largest still, so the smaller candidates carry
+        # nothing new, and leaving them would make --embed-thumbnail fail the item
+        # with "Supported filetypes for thumbnail embedding are: mp3, mkv/mka, ..."
+        result['thumbnails'] = []
+        result['formats'] = [{
+            'url': thumbnail['url'],
+            'protocol': 'https',
+            'format_id': 'image',
+            'format_note': 'Photo',
+            'ext': 'jpg',
+            'width': int_or_none(thumbnail.get('width')),
+            'height': int_or_none(thumbnail.get('height')),
+            'http_headers': {
+                'Referer': 'https://www.instagram.com/',
+            },
+        }]
+        return result
+
+    def _extract_product(self, product_info, *args, **kwargs):
+        result = super()._extract_product(product_info, *args, **kwargs)
+        # Reels and Stories report plays rather than views, so yt-dlp's view_count
+        # stays empty for most of what this plugin is used for.
+        item = product_info[0] if isinstance(product_info, list) else product_info
+        plays = traverse_obj(item, (
+            ('play_count', 'ig_play_count'), {int_or_none}, any))
+        if plays is not None and isinstance(result, dict) and result.get('view_count') is None:
+            result['view_count'] = plays
+            for entry in result.get('entries') or ():
+                if isinstance(entry, dict):
+                    entry.setdefault('view_count', plays)
+        return result
+
     def _verification_enabled(self):
         return self._plugin_flag('verify', default=True)
 
@@ -539,6 +662,10 @@ class _InstagramHDRMixin:
             self.to_screen(
                 'Instagram HDR plugin disabled; using yt-dlp\'s built-in extractor')
             return
+
+        # Report a mistyped value once, up front, rather than only on the first
+        # item that happens to carry an HDR ladder
+        self._hevc_encoder()
 
         cookies = self._get_cookies(self._BASE_URL)
         if not cookies.get('sessionid'):
@@ -632,16 +759,20 @@ class _InstagramHDRMixin:
         result = {**native, 'formats': [
             _video_format(track, quality) for quality, track in enumerate(videos)]}
         include_xhe_aac = self._plugin_flag('include_xhe_aac')
-        _merge_native_formats(result, native, include_xhe_aac)
+        if unpaired := _merge_native_formats(result, native, include_xhe_aac):
+            self._debug(f'No native formats paired for media id(s): {", ".join(unpaired)}')
         _disambiguate_format_ids(result['formats'])
         if not videos:
-            self.to_screen(
-                'No VP9/AV1 10-bit HDR representation in this media response; keeping available SDR formats')
-            return result
+            if _has_video(product_media):
+                self.to_screen(
+                    'No VP9/AV1 10-bit HDR representation in this media response; '
+                    'keeping available SDR formats')
+            return self._image_fallback(result)
 
         best_video = videos[-1]
         message = (
-            f'HDR formats available: up to {best_video["width_int"]}x{best_video["height_int"]}, '
+            f'HDR formats available: {len(videos)} rendition(s), up to '
+            f'{best_video["width_int"]}x{best_video["height_int"]}, '
             f'{best_video["frame_rate_float"]:g} fps, {best_video["hdr_kind"]}')
         if include_xhe_aac:
             xhe_audios = [track for track in audios if track.get('codecs') == 'mp4a.40.42']
@@ -655,6 +786,7 @@ class _InstagramHDRMixin:
             # Resolved per extractor, so instagramhdrstory:* options only affect Stories
             '_instagram_hdr_verify': self._verification_enabled(),
             '_instagram_hdr_hevc': self._plugin_flag('hevc'),
+            '_instagram_hdr_hevc_encoder': self._hevc_encoder(),
         }
 
 
@@ -662,15 +794,18 @@ class InstagramHDRIE(_InstagramHDRMixin, InstagramIE):
     IE_NAME = 'instagram:hdr'
     IE_DESC = 'Instagram videos and Reels with HDR formats'
     _NATIVE_IE = InstagramIE
-    _VALID_URL = (
-        r'(?P<url>https?://(?:www\.)?instagram\.com'
-        r'(?:/(?!share/)[^/?#]+)?/(?:p|reels?)/(?P<id>[^/?#&]+))'
-    )
+    # Follow the built-in pattern instead of repeating it: `suitable` only claims
+    # URLs the native extractor also accepts, so any URL form this misses (such
+    # as /tv/, which InstagramIOSIE redirects to) would silently lose HDR.
+    _VALID_URL = InstagramIE._VALID_URL
     _TESTS = [{
         'url': 'https://www.instagram.com/reel/Dcq5912OAjj/?igsh=example&foo=bar',
         'only_matching': True,
     }, {
         'url': 'https://www.instagram.com/p/Dcq9fquOcko',
+        'only_matching': True,
+    }, {
+        'url': 'https://www.instagram.com/tv/Dcq9fquOcko/',
         'only_matching': True,
     }]
 
@@ -737,13 +872,9 @@ class InstagramHDRStoryIE(_InstagramHDRMixin, InstagramStoryIE):
             entries, playlist_id=story_id, playlist_title=reel.get('title') or f'Story by {username}')
 
     def _extract_product_media(self, product_media):
-        is_video = bool(
-            product_media.get('media_type') == 2
-            or product_media.get('video_versions')
-            or product_media.get('video_dash_manifest')
-        )
-        if not is_video:
-            return InstagramBaseIE._extract_product_media(self, product_media)
+        if not _has_video(product_media):
+            return self._image_fallback(
+                InstagramBaseIE._extract_product_media(self, product_media))
 
         media_id = str(product_media.get('pk') or '')
         tray_manifest = traverse_obj(product_media, ('video_dash_manifest', {str})) or ''
@@ -756,5 +887,8 @@ class InstagramHDRStoryIE(_InstagramHDRMixin, InstagramStoryIE):
             media_id, media_id, note='Downloading HDR story info', fatal=False)
         if detailed_media:
             detailed_result = super()._extract_product_media({**product_media, **detailed_media})
-            _merge_native_formats(result, detailed_result, self._plugin_flag('include_xhe_aac'))
+            if unpaired := _merge_native_formats(
+                    result, detailed_result, self._plugin_flag('include_xhe_aac')):
+                self._debug(
+                    f'No detail formats paired for media id(s): {", ".join(unpaired)}')
         return self._enrich_formats(result, media_id, media_id)

@@ -62,6 +62,88 @@ class HDRMetadataReviewTests(unittest.TestCase):
             with self.subTest(codec=codec, expected=expected, properties=bool(properties)):
                 self.assert_hdr_kind(video_manifest(codec, properties=properties), expected)
 
+    def test_transfer_alone_is_enough_without_a_primaries_property(self):
+        # The manifest states the transfer characteristic outright; requiring an
+        # hdr/hlg/pq name on top of it rejected only genuine HDR
+        transfer_only = (
+            '<SupplementalProperty schemeIdUri="urn:mpeg:mpegB:cicp:'
+            'TransferCharacteristics" value="%s"/>')
+        for codec, transfer, expected in (
+            ('vp09.02.10.10', 18, 'HLG'),
+            ('vp09.02.10.10', 16, 'HDR10'),
+            ('av01.0.08M.10', 18, 'HLG'),
+            ('av01.0.08M.10', 16, 'HDR10'),
+            # 1 is BT.709: an explicit SDR transfer still wins
+            ('vp09.02.10.10', 1, None),
+        ):
+            with self.subTest(codec=codec, transfer=transfer):
+                self.assert_hdr_kind(video_manifest(
+                    codec, tag='video', properties=transfer_only % transfer), expected)
+
+    def test_transfer_names_without_cicp_are_recognised(self):
+        for tag, expected in (
+            ('arib-std-b67', 'HLG'),
+            ('smpte2084', 'HDR10'),
+            ('dash_r2evevp9-hdr_q90', 'HDR'),
+            ('dash_r2evevp9_q90', None),
+        ):
+            with self.subTest(tag=tag):
+                self.assert_hdr_kind(video_manifest('vp09.02.40.10', tag=tag), expected)
+
+    def test_unparsable_cicp_value_behaves_like_an_absent_property(self):
+        # A single malformed value= used to read as CICP 0 and drop the ladder
+        for primaries in ('', 'value=""', 'value="nine"'):
+            with self.subTest(primaries=primaries):
+                self.assert_hdr_kind(video_manifest('vp09.02.40.10', properties=(
+                    f'<EssentialProperty schemeIdUri="urn:mpeg:mpegB:cicp:ColourPrimaries" {primaries}/>'
+                    '<EssentialProperty schemeIdUri="urn:mpeg:mpegB:cicp:'
+                    'TransferCharacteristics" value="18"/>')), 'HLG')
+
+    def test_an_empty_representation_does_not_swallow_the_next_one(self):
+        tracks = PLUGIN_MODULE._parse_manifest('''<MPD><Period>
+          <AdaptationSet contentType="video">
+            <Representation id="ghost" codecs="vp09.02.10.10" width="426" height="240"
+              bandwidth="100000" mimeType="video/mp4" FBEncodingTag="dash_vp9_hlg_hdr_240" />
+            <Representation id="real" codecs="vp09.02.40.10.01.09.18.09.00" width="1080"
+              height="1920" bandwidth="8000000" mimeType="video/mp4">
+              <BaseURL>https://cdn.example/real.mp4</BaseURL>
+            </Representation>
+          </AdaptationSet></Period></MPD>''')
+        self.assertEqual(len(tracks), 1)
+        self.assertEqual(
+            (tracks[0]['id'], tracks[0]['width_int'], tracks[0]['height_int'],
+             tracks[0]['bandwidth_int'], tracks[0]['url'], tracks[0]['hdr_kind']),
+            ('real', 1080, 1920, 8000000, 'https://cdn.example/real.mp4', 'HLG'))
+
+    def test_an_empty_representations_tag_does_not_promote_its_siblings(self):
+        self.assert_hdr_kind('''<MPD><Period><AdaptationSet contentType="video">
+          <Representation id="ghost" codecs="vp09.02.10.10" FBEncodingTag="dash_vp9_hlg_hdr_240" />
+          <Representation id="plain" codecs="vp09.02.40.10" mimeType="video/mp4">
+            <BaseURL>https://cdn.example/plain.mp4</BaseURL>
+          </Representation>
+        </AdaptationSet></Period></MPD>''', None)
+
+    def test_commented_out_representations_are_not_formats(self):
+        tracks = PLUGIN_MODULE._parse_manifest('''<MPD><Period>
+          <AdaptationSet contentType="video">
+            <!-- <Representation id="dead" mimeType="video/mp4"
+                codecs="vp09.02.10.10.01.09.18.09.00" width="1080" height="1920"
+                bandwidth="1000000"><BaseURL>https://stale.example/x.mp4</BaseURL></Representation> -->
+            <Representation id="live" mimeType="video/mp4" bandwidth="2000000"
+                codecs="vp09.02.40.10.01.09.18.09.00" width="1080" height="1920">
+              <BaseURL>https://cdn.example/live.mp4</BaseURL>
+            </Representation>
+          </AdaptationSet></Period></MPD>''')
+        self.assertEqual([track['url'] for track in tracks], ['https://cdn.example/live.mp4'])
+
+    def test_comment_text_does_not_drive_the_hdr_heuristic(self):
+        self.assert_hdr_kind('''<MPD><Period><AdaptationSet contentType="video">
+          <!-- hdr grading notes: hlg pass -->
+          <Representation id="plain" codecs="vp09.02.40.10" mimeType="video/mp4">
+            <BaseURL>https://cdn.example/plain.mp4</BaseURL>
+          </Representation>
+        </AdaptationSet></Period></MPD>''', None)
+
     def test_hdr_text_in_adaptation_base_url_is_not_metadata(self):
         for url in (
             '<BaseURL>https://cdn.example/hdr/</BaseURL>',

@@ -1,12 +1,14 @@
 # yt-dlp Instagram HDR
 
-A [yt-dlp](https://github.com/yt-dlp/yt-dlp) plugin that adds HDR formats for Instagram Reels, Stories, and video posts.
+A [yt-dlp](https://github.com/yt-dlp/yt-dlp) plugin that adds HDR formats for Instagram Reels, Stories, IGTV, and video posts.
 
 Supports VP9 Profile 2 and AV1 10-bit HDR. By default, the plugin starts with
 Instagram's web API and checks the iOS API when a successful web response lacks
 HDR or separate audio. It combines HDR, SDR, progressive video and audio formats
 for the same media item, so no extra extractor arguments are needed for HDR
-discovery or `bv+ba`.
+discovery or `bv+ba`. The same CDN object is listed once even when it arrives
+from both APIs, from different edge hosts or under several `video_versions`
+entries.
 xHE-AAC is excluded unless explicitly enabled, or unless it is the only
 audio-only format available; a progressive video never replaces a separate audio
 track.
@@ -15,8 +17,10 @@ and the HDR video is verified with `ffprobe`.
 
 ## Requirements
 
-- Python 3.10+
-- yt-dlp 2026.08.19+
+- Python 3.11+ for current yt-dlp (yt-dlp dropped Python 3.10 in 2026.11.23).
+  The plugin itself still runs on Python 3.10, where pip keeps you on
+  yt-dlp 2026.08.19
+- yt-dlp 2026.08.19+ (tested up to 2026.11.23)
 - FFmpeg and `ffprobe` on your PATH (the executables, not the Python `ffmpeg` package)
 - Authenticated Instagram cookies for the plugin's API extraction
 
@@ -134,8 +138,12 @@ yt-dlp "VIDEO_URL"
 
 This uses yt-dlp's built-in extractor; available formats and anonymous access
 depend on Instagram. For authenticated extraction, choose the browser/profile
-deliberately and log in there first. Replace `VIDEO_URL` with a Reel, post or
-Story URL, keeping the quotes. `--cookies-from-browser chrome` is still supported;
+deliberately and log in there first. Replace `VIDEO_URL` with a Reel
+(`/reel/`, `/reels/`), post (`/p/`), IGTV (`/tv/`, which is also where
+`instagram://media?id=` resolves) or Story (`/stories/`) URL, keeping the
+quotes. `instagram.com/share/...` links are not supported by yt-dlp; open one in
+a browser and use the canonical URL it lands on.
+`--cookies-from-browser chrome` is still supported;
 to select a Chrome profile explicitly, use `--cookies-from-browser
 "chrome:PROFILE_DIRECTORY"`, replacing `PROFILE_DIRECTORY` with that profile's
 directory name or path (shown at `chrome://version`). Replace `chrome` with your
@@ -253,6 +261,22 @@ yt-dlp --cookies-from-browser chrome --extractor-args "instagramhdr:include_xhe_
 Remove `-F` to download. Enabling this option can make yt-dlp select xHE-AAC,
 which some players do not support. Leave it off for better compatibility.
 
+Photos are offered as a single `image` format: the largest still Instagram
+returns for that item. This applies to photo posts, to the photo items of a
+mixed carousel (which otherwise failed the whole post with
+`No video formats found!`) and to photo Stories (which were skipped silently).
+Since that file already is the largest still, such an item lists no separate
+thumbnails, so `--write-thumbnail` writes nothing extra for it and
+`--embed-thumbnail` skips it instead of failing on a JPEG. Video items are
+unaffected. To list only the videos again:
+
+```shell
+yt-dlp --cookies-from-browser chrome --extractor-args "instagramhdr:images=false" "VIDEO_URL"
+```
+
+With `images=false` a photo-only item has no formats, so yt-dlp reports an error
+for it; add `-i` to skip such items in a carousel or Story.
+
 ### Optional HEVC conversion
 
 HEVC conversion is **disabled by default**: without `instagramhdr:hevc`, the
@@ -279,6 +303,17 @@ better) and `-crf` the `libx265` quality (default 22, lower is better):
 
 ```shell
 yt-dlp --cookies-from-browser chrome --extractor-args "instagramhdr:hevc" --ppa "InstagramHDRHEVC:-q:v 40 -crf 26" "VIDEO_URL"
+```
+
+`--ppa` adds options to whichever encoder runs, but it cannot choose one.
+`instagramhdr:hevc_encoder` does: `auto` (the default: VideoToolbox first, then
+`libx265`), `videotoolbox`, or `x265`. Only the named encoder is attempted, so
+the conversion fails instead of falling back if it is missing or its output does
+not verify. On Apple silicon `libx265` reaches comparable quality at a smaller
+size than VideoToolbox, at a much slower speed:
+
+```shell
+yt-dlp --cookies-from-browser chrome --extractor-args "instagramhdr:hevc;hevc_encoder=x265" "VIDEO_URL"
 ```
 
 After a successful conversion the original is deleted, like with
@@ -308,7 +343,10 @@ cannot play.
 
 ### Other controls
 
-These `instagramhdr` options apply to Reels, posts, and Stories. Boolean values
+`view_count` is filled from Instagram's play count when the API does not report
+views, which is the usual case for Reels and Stories.
+
+These `instagramhdr` options apply to Reels, posts, IGTV, and Stories. Boolean values
 can be disabled explicitly, for example `instagramhdr:hevc=false`. To combine
 options, separate them with semicolons inside the same quoted argument:
 

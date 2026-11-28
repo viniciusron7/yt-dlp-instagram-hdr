@@ -171,8 +171,16 @@ class ManifestTests(unittest.TestCase):
         self.assertTrue(InstagramHDRIE.suitable('https://www.instagram.com/user/reels/ABC-123/'))
         self.assertTrue(InstagramHDRIE.suitable('https://www.instagram.com/p/ABC_123/'))
         self.assertTrue(InstagramHDRIE.suitable('https://www.instagram.com/user/p/ABC_123/'))
-        self.assertFalse(InstagramHDRIE.suitable('https://www.instagram.com/tv/ABC_123/'))
+        # Legacy IGTV paths resolve through the same shortcode and media endpoint,
+        # and InstagramIOSIE redirects instagram://media?id= URLs to them
+        self.assertTrue(InstagramHDRIE.suitable('https://www.instagram.com/tv/ABC_123/'))
+        self.assertTrue(InstagramHDRIE.suitable('https://www.instagram.com/user/tv/ABC_123/'))
         self.assertFalse(InstagramHDRIE.suitable('https://www.instagram.com/reels/audio/1234567890/'))
+        self.assertFalse(InstagramHDRIE.suitable('https://www.instagram.com/share/reel/ABC_123/'))
+        # Never claim a URL the built-in extractor rejects
+        self.assertEqual(
+            InstagramHDRIE._VALID_URL, InstagramIE._VALID_URL,
+            'the plugin pattern must track the built-in one')
         self.assertTrue(InstagramHDRStoryIE.suitable(
             'https://www.instagram.com/stories/example/'))
         self.assertTrue(InstagramHDRStoryIE.suitable(
@@ -211,6 +219,22 @@ class ManifestTests(unittest.TestCase):
         self.assertTrue(extractor._fallback_to_native)
         self.assertEqual(len(warnings), 1)
         self.assertIn('Falling back', warnings[0])
+
+    def test_bad_hevc_encoder_is_reported_before_any_request(self):
+        with YoutubeDL({'quiet': True, 'no_warnings': True, 'extractor_args': {
+                'instagramhdr': {'hevc_encoder': ['nvenc']}}}, auto_init=False) as downloader:
+            extractor = InstagramHDRIE(downloader)
+            extractor._get_cookies = lambda _url: self.fail(
+                'A rejected option must stop before the session is inspected')
+            with self.assertRaisesRegex(ExtractorError, 'auto, videotoolbox or x265'):
+                extractor._real_initialize()
+
+            # instagramhdr:disable turns the plugin off, so its options stop mattering
+            downloader.params['extractor_args']['instagramhdr']['disable'] = ['1']
+            extractor = InstagramHDRIE(downloader)
+            extractor.to_screen = lambda *_args, **_kwargs: None
+            extractor._real_initialize()
+            self.assertTrue(extractor._fallback_to_native)
 
     def test_story_missing_cookies_delegate_to_native_extractor(self):
         extractor = InstagramHDRStoryIE()
@@ -467,6 +491,182 @@ class ManifestTests(unittest.TestCase):
             [['hdr-A'], ['hdr-B', 'aac-B']],
         )
 
+    def test_one_cdn_object_is_kept_once_across_hosts_and_signatures(self):
+        # Instagram signs the same object differently in every API response, serves
+        # it from several edge hosts and lists one rendition under more than one
+        # video_versions entry, so comparing whole URLs keeps duplicates
+        hdr = {
+            'id': 'ABC123',
+            '_instagram_hdr': True,
+            'formats': [{
+                'format_id': 'hdr-video',
+                'url': 'https://edge-a.example/o1/v/t2/f2/hdr?oh=1',
+                'vcodec': 'vp9',
+                'acodec': 'none',
+            }],
+        }
+        native = {
+            'id': 'ABC123',
+            'formats': [{
+                'format_id': '123v',
+                'url': 'https://edge-a.example/o1/v/t2/f2/prog?oh=aaa',
+                'width': 720,
+                'height': 1280,
+            }, {
+                'format_id': '123v',
+                'url': 'https://edge-b.example/o1/v/t2/f2/prog?oh=bbb',
+                'width': 720,
+                'height': 1280,
+            }, {
+                'format_id': '123v',
+                'url': 'https://edge-a.example/o1/v/t2/f2/prog-sd?oh=ccc',
+                'width': 480,
+                'height': 852,
+            }, {
+                'format_id': 'hdr-video',
+                'url': 'https://edge-b.example/o1/v/t2/f2/hdr?oh=2',
+                'vcodec': 'vp9',
+                'acodec': 'none',
+            }],
+        }
+
+        self.assertEqual(_merge_native_formats(hdr, native), [])
+        self.assertEqual(
+            [(item['format_id'], item.get('height')) for item in hdr['formats']],
+            [('hdr-video', None), ('123v-0', 1280), ('123v-1', 852)],
+        )
+
+    def test_an_undecodable_media_id_still_keeps_audio_and_sdr_formats(self):
+        # id=None on both sides used to miss the id lookup and drop every
+        # non-HDR format, so bv+ba had no audio to mux
+        for pk in (None, 'not-a-number'):
+            with self.subTest(pk=pk):
+                extractor = InstagramHDRIE()
+                extractor.to_screen = lambda *_args, **_kwargs: None
+                media = {'media_type': 2, 'video_dash_manifest': ladder_manifest(),
+                         'video_versions': [{
+                             'id': 'prog', 'url': 'https://cdn.example/prog.mp4',
+                             'width': 720, 'height': 1280}]}
+                if pk is not None:
+                    media['pk'] = pk
+                result = extractor._extract_product_media(media)
+                self.assertIsNone(result['id'])
+                self.assertTrue(any(
+                    item['format_id'].startswith('hdr-') for item in result['formats']))
+                self.assertTrue(any(
+                    PLUGIN_MODULE._is_audio_only(item) for item in result['formats']),
+                    'the native audio track must survive an undecodable pk')
+                self.assertIn('prog', [item['format_id'] for item in result['formats']])
+
+    def test_photo_items_offer_the_largest_still_image(self):
+        for extractor in (InstagramHDRIE(), InstagramHDRStoryIE()):
+            with self.subTest(extractor.IE_NAME):
+                messages = []
+                extractor.to_screen = messages.append
+                extractor._download_json = lambda *_args, **_kwargs: self.fail(
+                    'Photos must not request video info')
+
+                result = extractor._extract_product_media({
+                    'pk': '123456789',
+                    'media_type': 1,
+                    'image_versions2': {'candidates': [
+                        {'url': 'https://cdn.example/large.jpg', 'width': 1080, 'height': 1920},
+                        {'url': 'https://cdn.example/small.jpg', 'width': 320, 'height': 568},
+                    ]},
+                })
+
+                self.assertEqual(
+                    [(item['format_id'], item['ext'], item['url'], item['height'])
+                     for item in result['formats']],
+                    [('image', 'jpg', 'https://cdn.example/large.jpg', 1920)])
+                # Keeping the candidates would make --embed-thumbnail fail on the JPEG
+                self.assertEqual(result['thumbnails'], [])
+                # The HDR ladder notice belongs to videos only
+                self.assertEqual(messages, [])
+                # Codecs stay unset: 'none' would make yt-dlp's default
+                # bestvideo*+bestaudio/best spec reject the only format
+                self.assertNotIn('vcodec', result['formats'][0])
+                self.assertNotIn('acodec', result['formats'][0])
+
+    def test_images_can_be_disabled(self):
+        with YoutubeDL({'quiet': True, 'no_warnings': True, 'extractor_args': {
+                'instagramhdr': {'images': ['false']}}}, auto_init=False) as downloader:
+            extractor = InstagramHDRIE(downloader)
+            extractor.to_screen = lambda *_args, **_kwargs: None
+
+            result = extractor._extract_product_media({
+                'pk': '123456789',
+                'media_type': 1,
+                'image_versions2': {'candidates': [
+                    {'url': 'https://cdn.example/large.jpg', 'width': 1080, 'height': 1920}]},
+            })
+
+        self.assertEqual(result['formats'], [])
+        self.assertTrue(result['thumbnails'])
+
+    def test_play_count_fills_the_missing_view_count(self):
+        extractor = InstagramHDRIE()
+        extractor.to_screen = lambda *_args, **_kwargs: None
+        media = {
+            'pk': '123456789',
+            'media_type': 2,
+            'play_count': 4321,
+            'user': {'username': 'tester'},
+            'video_versions': [{
+                'id': 'sdr',
+                'url': 'https://cdn.example/sdr.mp4',
+                'width': 720,
+                'height': 1280,
+            }],
+        }
+
+        self.assertEqual(
+            extractor._extract_product(media, get_comments=False)['view_count'], 4321)
+
+        carousel = extractor._extract_product({
+            'pk': '123456780',
+            'ig_play_count': 99,
+            'user': {'username': 'tester'},
+            'carousel_media': [media],
+        }, get_comments=False)
+        self.assertEqual(carousel['view_count'], 99)
+        self.assertEqual([entry['view_count'] for entry in carousel['entries']], [99])
+
+        # A real view_count is never replaced by the play count
+        self.assertEqual(extractor._extract_product(
+            {**media, 'view_count': 7}, get_comments=False)['view_count'], 7)
+
+    def test_hevc_encoder_option_restricts_the_encoder(self):
+        cases = {
+            'unset': (None, ['hevc_videotoolbox', 'libx265'], True),
+            'auto': ('auto', ['hevc_videotoolbox', 'libx265'], True),
+            'videotoolbox': ('videotoolbox', ['hevc_videotoolbox'], False),
+            'x265': ('x265', ['libx265'], True),
+            # A name from a stale info JSON must not disable the conversion
+            'unknown': ('nvenc', ['hevc_videotoolbox', 'libx265'], True),
+        }
+        for name, (requested, expected, succeeds) in cases.items():
+            with self.subTest(name), tempfile.TemporaryDirectory() as directory:
+                source = Path(directory, 'video.mp4')
+                source.write_bytes(b'vp9')
+                used = []
+
+                def encode(_src, dest, encoder, *_args, used=used):
+                    used.append(encoder)
+                    # VideoToolbox always fails here, so the attempt order is visible
+                    Path(dest).write_bytes(b'vp9' if encoder == 'hevc_videotoolbox' else b'hevc')
+
+                converter = fake_hevc_converter(encode=encode)
+                info = hevc_info(source, _instagram_hdr_hevc_encoder=requested)
+                if succeeds:
+                    converter.run(info)
+                    self.assertEqual(source.read_bytes(), b'hevc')
+                else:
+                    with self.assertRaisesRegex(PostProcessingError, 'hevc_videotoolbox'):
+                        converter.run(info)
+                    self.assertEqual(source.read_bytes(), b'vp9')
+                self.assertEqual(used, expected)
+
     def test_sdr_items_keep_xhe_aac_only_when_enabled_if_compatible_audio_exists(self):
         mpd = manifest('vp09.00.40.08.01.01.01.01.00', 'dash-vp9-sdr').replace('</Period>', '''
           <AdaptationSet contentType="audio">
@@ -588,7 +788,9 @@ class ManifestTests(unittest.TestCase):
             {'id': 'SDR', 'formats': [{'format_id': 'progressive', 'vcodec': 'h264', 'acodec': None}, dict(xhe)]},
         ]}
         native = {'_type': 'playlist', 'entries': [{'id': 'HDR', 'formats': []}]}
-        self.assertEqual(_merge_native_formats(info, native), ['HDR', 'SDR'])
+        # Only an entry with no counterpart at all counts as unpaired: 'HDR' was
+        # found and simply had nothing to contribute, which is not a failure
+        self.assertEqual(_merge_native_formats(info, native), ['SDR'])
         self.assertEqual([[fmt['format_id'] for fmt in entry['formats']] for entry in info['entries']],
                          [['hdr-v', 'ios-xhe'], ['progressive', 'ios-xhe']])
 
@@ -1260,19 +1462,26 @@ class ManifestTests(unittest.TestCase):
             self.assertEqual([pp.pp_key() for pp in downloader._pps['after_move']], ['InstagramHDRVerify'])
 
     def test_hdr_options_survive_an_info_json_round_trip(self):
-        with YoutubeDL({'quiet': True, 'extractor_args': {'instagramhdr': {'hevc': ['']}}},
-                       auto_init=False) as downloader, tempfile.TemporaryDirectory() as directory:
+        with YoutubeDL({'quiet': True, 'extractor_args': {'instagramhdr': {
+                'hevc': [''], 'hevc_encoder': ['x265']}}},
+                auto_init=False) as downloader, tempfile.TemporaryDirectory() as directory:
             extractor = InstagramHDRIE(downloader)
             extractor.to_screen = lambda _message: None
             info = PLUGIN_MODULE._InstagramHDRMixin._extract_product_media(extractor, {
                 'pk': '123456789', 'video_dash_manifest': ladder_manifest()})
             loaded = json.loads(json.dumps(downloader.sanitize_info(info, remove_private_keys=True)))
             self.assertTrue(loaded['_instagram_hdr'] and loaded['_instagram_hdr_hevc'])
+            self.assertEqual(loaded['_instagram_hdr_hevc_encoder'], 'x265')
             source = Path(directory, 'video.mp4')
             source.write_bytes(b'vp9')
             loaded.update(filepath=str(source), ext='mp4', dynamic_range='HLG')
-            fake_hevc_converter(downloader).run(loaded)
+            used = []
+            converter = fake_hevc_converter(downloader, encode=lambda _src, dest, encoder, *_a: (
+                used.append(encoder), Path(dest).write_bytes(b'hevc')))
+            converter.run(loaded)
             self.assertEqual(source.read_bytes(), b'hevc')
+            # The encoder choice must survive the round trip, not reset to auto
+            self.assertEqual(used, ['libx265'])
 
     def test_hevc_skips_a_source_that_is_not_hdr_but_fails_without_ffprobe(self):
         sdr = {'codec_type': 'video', 'codec_name': 'vp9', 'profile': 'Profile 0', 'pix_fmt': 'yuv420p',

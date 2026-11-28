@@ -159,6 +159,10 @@ class InstagramHDRHEVCPP(InstagramHDRVerifyPP):
         ('libx265', '-preset', 'fast', '-crf', '22', '-pix_fmt', 'yuv420p10le',
          '-x265-params', 'log-level=error'),
     )
+    # instagramhdr:hevc_encoder: --ppa can add options to whichever encoder runs,
+    # but it cannot pick one, and on Apple silicon libx265 reaches the same quality
+    # at a noticeably smaller size than VideoToolbox does
+    _ENCODER_NAMES = {'videotoolbox': 'hevc_videotoolbox', 'x265': 'libx265'}
 
     def run(self, info):
         path = info.get('_instagram_hdr_hevc') and self._hdr_path(info, 'HEVC conversion')
@@ -206,7 +210,7 @@ class InstagramHDRHEVCPP(InstagramHDRVerifyPP):
         temp_path = prepend_extension(out_path, 'temp')
         self.to_screen(f'Converting HDR video to HEVC: "{out_path}"')
         try:
-            self._convert(path, temp_path)
+            self._convert(path, temp_path, info.get('_instagram_hdr_hevc_encoder'))
             backup = self._back_up(path, original_path, force) if original_path != path else None
             try:
                 os.replace(temp_path, out_path)
@@ -239,9 +243,11 @@ class InstagramHDRHEVCPP(InstagramHDRVerifyPP):
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL)
         return set(re.findall(r'(?m)^\s*V\S*\s+(\S+)', stdout)) if returncode == 0 else set()
 
-    def _convert(self, path, temp_path):
+    def _convert(self, path, temp_path, requested=None):
         errors = []
-        for encoder, *options in self._ENCODERS:
+        wanted = self._ENCODER_NAMES.get(requested)
+        encoders = [entry for entry in self._ENCODERS if not wanted or entry[0] == wanted]
+        for encoder, *options in encoders:
             if self._available_encoders and encoder not in self._available_encoders:
                 errors.append(f'{encoder} is not in this FFmpeg build')
                 continue
