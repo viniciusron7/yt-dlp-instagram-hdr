@@ -18,8 +18,8 @@ and the HDR video is verified with `ffprobe`.
 ## Requirements
 
 - Python 3.11+ for current yt-dlp (yt-dlp dropped Python 3.10 in 2026.11.23).
-  The plugin itself still runs on Python 3.10, where pip keeps you on
-  yt-dlp 2026.08.19
+  The plugin itself still runs on Python 3.10, where pip installs the newest
+  yt-dlp that supports it, 2026.10.21
 - yt-dlp 2026.08.19+ (tested up to 2026.11.23)
 - FFmpeg and `ffprobe` on your PATH (the executables, not the Python `ffmpeg` package)
 - Authenticated Instagram cookies for the plugin's API extraction
